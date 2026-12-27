@@ -64,6 +64,84 @@ fn psola_and_wsola_preserve_expected_lengths_and_finite_samples() {
 }
 
 #[test]
+fn tdpola_edges_have_no_fallback_or_wrap_steps() {
+    let sr = 22050u32;
+    let f0 = 145.0f32;
+    for n in [1874usize, 2426, 2866] {
+        let mut x = vec![0.0f32; n];
+        for i in 0..n {
+            let t = i as f32 / sr as f32;
+            let env = 0.25 + 0.75 * (std::f32::consts::PI * i as f32 / n as f32).sin().powi(2);
+            x[i] = env
+                * ((2.0 * std::f32::consts::PI * f0 * t).sin() * 0.45
+                    + (2.0 * std::f32::consts::PI * 2.0 * f0 * t + 0.4).sin() * 0.22
+                    + (2.0 * std::f32::consts::PI * 3.0 * f0 * t + 1.1).sin() * 0.12);
+        }
+        let src_jump = x
+            .windows(2)
+            .map(|w| (w[1] - w[0]).abs())
+            .fold(0.0f32, f32::max);
+        let fallback = (sr as f32 / f0) as usize;
+        for (rate, pf) in [(1.0f32, 1.04f32), (1.0, 0.94), (1.12, 1.035), (0.94, 0.94)] {
+            let y = psola::tdpola(&x, sr, rate, pf, fallback);
+            let expect = (n as f32 / rate).round() as usize;
+            assert!(
+                (y.len() as i64 - expect as i64).abs() <= 1,
+                "len {} vs {}",
+                y.len(),
+                expect
+            );
+            assert!(y.iter().all(|v| v.is_finite()));
+            let y_jump = y
+                .windows(2)
+                .map(|w| (w[1] - w[0]).abs())
+                .fold(0.0f32, f32::max);
+            // Mirrored OLA edges stay in the same amplitude/derivative range
+            // as the source; the old zero-weight fallback and period wrap
+            // produced single-sample jumps several times larger.
+            assert!(
+                y_jump <= src_jump * 2.2 + 0.02,
+                "n={n} rate={rate} pf={pf}: output jump {y_jump:.3} > source {src_jump:.3}"
+            );
+            let p = (sr as f32 / f0) as usize;
+            for (label, seg) in [
+                ("head", &y[..p.min(y.len())]),
+                ("tail", &y[y.len() - p.min(y.len())..]),
+            ] {
+                let seg_jump = seg
+                    .windows(2)
+                    .map(|w| (w[1] - w[0]).abs())
+                    .fold(0.0f32, f32::max);
+                assert!(
+                    seg_jump <= src_jump * 2.2 + 0.02,
+                    "n={n} rate={rate} pf={pf} {label}: jump {seg_jump:.3} > source {src_jump:.3}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn declick_join_bridges_processed_phone_boundaries() {
+    let out = vec![0.8f32; 64];
+    let mut next = vec![-0.2f32; 128];
+    psola::declick_join(&out, &mut next, 24);
+    assert!((out[63] - next[0]).abs() < 1e-6);
+    assert!((next[0] - 0.8).abs() < 1e-6);
+    // Correction decays monotonically to zero and leaves the rest untouched.
+    assert_eq!(next[24], -0.2);
+    let bridge_jump = next[..25]
+        .windows(2)
+        .map(|w| (w[1] - w[0]).abs())
+        .fold(0.0f32, f32::max);
+    assert!(bridge_jump < 0.07, "bridge jump {bridge_jump}");
+    // A short tail still de-clicks without panicking.
+    let mut short = vec![0.4f32; 8];
+    psola::declick_join(&out, &mut short, 24);
+    assert!((short[0] - 0.8).abs() < 1e-6);
+}
+
+#[test]
 fn crossfade_and_smooth_join_keep_length() {
     let a = vec![0.5f32; 400];
     let b = vec![-0.25f32; 300];
@@ -73,6 +151,111 @@ fn crossfade_and_smooth_join_keep_length() {
     let mut o2 = a.clone();
     psola::smooth_join_preserve(&mut o2, &b, 64);
     assert_eq!(o2.len(), 400 + 300);
+}
+
+#[test]
+fn crackle_detector_clean_on_story_and_early_stream_if_data_present() {
+    use std::process::Command;
+    let Some(mut root) =
+        voices_root("crackle_detector_clean_on_story_and_early_stream_if_data_present")
+    else {
+        return;
+    };
+    // Prefer real packs under LUMEN_VOICES_DIR; fall back to the local
+    // `build/smoke-voices` directory used by maintainer smoke tests.
+    if !root.join("yar_premium/index.bin").exists()
+        && !root.join("yar_premium").is_dir()
+        && !root.join("yar/index.bin").exists()
+    {
+        root = repo_path("build/smoke-voices");
+    }
+    let find = |ids: &[&str]| -> Option<PathBuf> {
+        ids.iter().find_map(|id| {
+            let d = root.join(id);
+            (d.join("index.bin").exists() && d.join("corpus.pcm").exists()).then_some(d)
+        })
+    };
+    let mut dirs: Vec<(&str, PathBuf)> = Vec::new();
+    for v in ["yar", "kira", "mila"] {
+        let Some(d) = find(&[&format!("{v}_premium"), v]) else {
+            eprintln!(
+                "SKIP: crackle_detector_clean_on_story_and_early_stream_if_data_present: missing packs under {}",
+                root.display()
+            );
+            return;
+        };
+        dirs.push((v, d));
+    }
+    let script = repo_path("tools/crackle_detect.py");
+    if !script.exists() {
+        eprintln!("SKIP: tools/crackle_detect.py not present");
+        return;
+    }
+    let out_dir = repo_path(&format!("build/crackle-test-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&out_dir);
+    std::fs::create_dir_all(&out_dir).expect("mkdir crackle-test");
+    let bin = env!("CARGO_BIN_EXE_lumen-tts");
+    let story = "Сегодня прекрасная погода, и мы пойдём гулять в парк после обеда.";
+    let mut cases: Vec<(String, String, Vec<&str>)> = Vec::new();
+    for (v, d) in &dirs {
+        cases.push((
+            format!("{v}_story"),
+            d.to_str().unwrap().to_string(),
+            vec![story, "--out-rate", "22050"],
+        ));
+    }
+    let full = "Привет! Это проверка русского голоса Кира. Один, два, три.";
+    let kdir = dirs
+        .iter()
+        .find(|(v, _)| *v == "kira")
+        .map(|(_, d)| d.clone())
+        .unwrap();
+    cases.push((
+        "kira_early_full".to_string(),
+        kdir.to_str().unwrap().to_string(),
+        vec![full, "--early-stream", "1", "--out-rate", "22050"],
+    ));
+    for (name, voice_dir, extra) in cases {
+        let wav = out_dir.join(format!("{name}.wav"));
+        let log = out_dir.join(format!("{name}.log"));
+        let out = Command::new(bin)
+            .env("LUMEN_TRACE_PHONES", "1")
+            .args([
+                "--voice-dir",
+                &voice_dir,
+                "--text",
+                extra[0],
+                "--out",
+                wav.to_str().unwrap(),
+            ])
+            .args(&extra[1..])
+            .output()
+            .expect("spawn engine");
+        std::fs::write(&log, &out.stderr).expect("write trace");
+        assert!(
+            out.status.success(),
+            "engine failed for {name}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let det = Command::new("python3")
+            .arg(&script)
+            .args([
+                "--wav",
+                wav.to_str().unwrap(),
+                "--trace",
+                log.to_str().unwrap(),
+                "--check",
+            ])
+            .output()
+            .expect("run crackle detector");
+        assert!(
+            det.status.success(),
+            "crackle detector failed for {name}:\n{}{}",
+            String::from_utf8_lossy(&det.stdout),
+            String::from_utf8_lossy(&det.stderr)
+        );
+    }
+    let _ = std::fs::remove_dir_all(&out_dir);
 }
 
 #[test]

@@ -2,9 +2,9 @@
 # Package a deterministic release bundle for one platform.
 #
 # Usage: scripts/package_release.sh VERSION PLATFORM TAG [OUTDIR]
-#   VERSION  numeric version without leading v (e.g. 0.1.1)
+#   VERSION  numeric version without leading v (e.g. 0.1.2)
 #   PLATFORM linux-amd64 or linux-arm64
-#   TAG      release tag (e.g. v0.1.1)
+#   TAG      release tag (e.g. v0.1.2)
 #   OUTDIR   output directory (default: release-assets)
 #
 # Expects ./scripts/build_ffi.sh to have staged dist/{lib,include,bin}.
@@ -35,7 +35,7 @@ install -m 0755 dist/lib/liblumen_tts.so "$STAGE/lib/liblumen_tts.so"
 install -m 0644 dist/include/lumen_tts.h "$STAGE/include/lumen_tts.h"
 install -m 0755 dist/bin/lumen-tts "$STAGE/bin/lumen-tts"
 install -m 0755 dist/bin/lumen-convert "$STAGE/bin/lumen-convert"
-install -m 0644 README.md LICENSE LICENSE-MIT LICENSE-APACHE "$STAGE/"
+install -m 0644 README.md CHANGELOG.md LICENSE LICENSE-MIT LICENSE-APACHE "$STAGE/"
 install -m 0644 docs/*.md "$STAGE/docs/"
 install -m 0644 dicts/*.dict "$STAGE/dicts/"
 install -m 0644 tools/*.py tools/stress_suite.txt "$STAGE/tools/"

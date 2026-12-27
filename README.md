@@ -22,9 +22,9 @@ under MIT OR Apache-2.0.
   this repository.
 - Unit selection: parallel unary scoring with context/duration/pitch costs and
   a beam Viterbi search with source-chain continuation bonuses.
-- Synthesis: TD-PSOLA pitch/time scaling, WSOLA time scaling, crossfade/smooth
-  joins, runtime-dispatched SIMD kernels (`AVX2`/`SSE2`/`NEON` with scalar
-  fallback).
+- Synthesis: TD-PSOLA pitch/time scaling with reflected OLA edges, WSOLA time
+  scaling, de-click and crossfade joins, runtime-dispatched SIMD kernels
+  (`AVX2`/`SSE2`/`NEON` with scalar fallback).
 - Timbre controls: 12 calibrated presets (`neutral`, `warm`, `bright`, `soft`,
   `young`, `deep`, `radio`, `resonant`, `whisper`, `velvet`, `warmbreath`,
   `softlow`), formant shift, 3-band EQ, breathiness, rate, pitch and tone.
@@ -156,8 +156,13 @@ file format and override order.
 - `dicts/` — built-in core dictionary and example dictionary overlays.
 - `docs/` — API, dictionary, pack format, importer and quality notes.
 - `scripts/`, `tests/c/`, `tools/` — build/stage/package scripts, C ABI
-  tests, synthetic fixture generator and audio diagnostics.
+  tests, synthetic fixture generator and audio diagnostics (including
+  `tools/crackle_detect.py` for boundary/processed-tail click detection).
 - `configs/` — example environment and plugin configuration.
+
+## Release notes
+
+See [CHANGELOG.md](CHANGELOG.md) and [docs/QUALITY.md](docs/QUALITY.md).
 
 ## License
 

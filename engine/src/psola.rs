@@ -154,8 +154,22 @@ pub fn tdpola(samples: &[f32], sr: u32, rate: f32, pf: f32, fallback_period: usi
             }
             let si = sc + j as isize - p_i;
             let w = window[j];
-            if si >= 0 && si < samples.len() as isize {
-                acc[oi as usize] += samples[si as usize] * w;
+            // Reflect source indices past either edge so the final/first
+            // grains keep full OLA coverage.  Wrapping by a nominal period
+            // would splice a mismatched phase (and raw glitches) into the
+            // edges; reflection is sample-continuous at both boundaries.
+            let n_i = samples.len() as isize;
+            let wrapped = if si >= 0 && si < n_i {
+                Some(si as usize)
+            } else if si < 0 {
+                let r = -1 - si;
+                (r >= 0 && r < n_i).then_some(r as usize)
+            } else {
+                let r = 2 * n_i - 2 - si;
+                (r >= 0 && r < n_i).then_some(r as usize)
+            };
+            if let Some(wi) = wrapped {
+                acc[oi as usize] += samples[wi] * w;
                 wsum[oi as usize] += w;
             }
         }
@@ -173,14 +187,6 @@ pub fn tdpola(samples: &[f32], sr: u32, rate: f32, pf: f32, fallback_period: usi
             let si = ((i as f32 * src_scale) as usize).min(samples.len() - 1);
             acc[i] = samples[si];
         }
-    }
-    // A very short edge fade avoids numerical edge discontinuity without
-    // affecting contiguous-chain joins (which are appended directly).
-    let edge = 4usize.min(target_len / 4).max(1);
-    for i in 0..edge {
-        let f = i as f32 / edge as f32;
-        acc[i] *= f;
-        acc[target_len - 1 - i] *= f;
     }
     acc
 }
@@ -282,14 +288,28 @@ fn wsola_impl(samples: &[f32], rate: f32, min_win: usize) -> Vec<f32> {
         out_pos += hop;
         first = false;
     }
-    // Final fade at the truncated tail, very short fade-in at start.
-    let fe = 8usize.min(hop / 4).min(target_len / 8).max(1);
-    for i in 0..fe {
-        let f = i as f32 / fe as f32;
-        out[i] *= f;
-        out[target_len - 1 - i] *= f;
-    }
     out
+}
+
+/// Smooth a splice boundary without changing duration: match the first sample
+/// of `next` to the last sample of `out` and decay the correction over a
+/// short raised-cosine bridge.  Used for processed (PSOLA/WSOLA) phone joins
+/// where a crossfade would trim consonant onsets or shift duration.
+pub fn declick_join(out: &[f32], next: &mut [f32], bridge: usize) {
+    if out.is_empty() || next.is_empty() {
+        return;
+    }
+    let n = bridge.min(next.len()).max(1);
+    let x0 = out[out.len() - 1];
+    let err = x0 - next[0];
+    if err.abs() < 1e-7 {
+        return;
+    }
+    for k in 0..n {
+        let t = k as f32 / n as f32;
+        let w = 0.5 + 0.5 * (PI * t).cos();
+        next[k] += err * w;
+    }
 }
 
 /// Equal-power crossfade `next` onto the tail of `out`, trimming `next[xf..]`.

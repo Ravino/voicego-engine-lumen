@@ -224,6 +224,20 @@ fn effective_duration_scale(
             crate::voice::VoiceKind::Kira => 1.0,
             crate::voice::VoiceKind::Mila => 1.08,
         };
+    } else if matches!(kind, crate::voice::VoiceKind::Yar) && !is_list_like_utt(utt) {
+        // Short multi-sentence greetings/exclamations ("Привет! ... Один,
+        // два, три.") run slightly long with the wider Yar declination and
+        // accent model; keep their overall pacing close to the calibrated target.
+        let n = utt.syms.len();
+        let mut phrases = 1usize;
+        for i in 0..n.saturating_sub(1) {
+            if utt.pause_after.get(i).copied().unwrap_or(0) >= 90 {
+                phrases += 1;
+            }
+        }
+        if phrases >= 4 {
+            d *= 0.93;
+        }
     }
     d
 }
@@ -240,8 +254,12 @@ fn statement_contour_gain(
     list_short: bool,
 ) -> f32 {
     if list_like {
-        if list_short && matches!(kind, crate::voice::VoiceKind::Mila) {
-            1.5
+        if list_short {
+            match kind {
+                crate::voice::VoiceKind::Yar => 0.7,
+                crate::voice::VoiceKind::Kira => 0.9,
+                crate::voice::VoiceKind::Mila => 0.5,
+            }
         } else {
             0.0
         }
@@ -289,6 +307,7 @@ pub struct SynthesisSession<'a> {
     pending: Vec<f32>,
     emitted_total: usize,
     prev_contiguous_eligible: bool,
+    prev_processed: bool,
     fade_in_next: bool,
     holdback: usize,
     style: StyleProcessor,
@@ -352,6 +371,7 @@ impl<'a> SynthesisSession<'a> {
                 pending: Vec::with_capacity(8192),
                 emitted_total: 0,
                 prev_contiguous_eligible: false,
+                prev_processed: false,
                 fade_in_next: false,
                 holdback: 0,
                 style: style_proc,
@@ -433,6 +453,7 @@ impl<'a> SynthesisSession<'a> {
             pending: Vec::with_capacity(8192),
             emitted_total: 0,
             prev_contiguous_eligible: false,
+            prev_processed: false,
             fade_in_next: false,
             holdback,
             style: style_proc,
@@ -574,13 +595,17 @@ impl<'a> SynthesisSession<'a> {
             let list_short = list_like && self.utt.syms.len() <= 16;
             let gain = statement_contour_gain(self.voice.kind, &self.utt, list_like, list_short);
             base_contour_st + prosody_st * gain
-        } else {
+        } else if self.utt.question && rec.voiced() && rec.b0 > 0 {
+            // Terminal question rise and its voiced consonants.
             base_contour_st
+        } else {
+            0.0
         };
         let semis = self.cfg.pitch_semitones + (self.cfg.tone - 1.0) * 2.0 + contour_st;
         let pf = 2.0f32.powf(semis / 12.0);
         let pitch_active = (pf - 1.0).abs() > 1e-4;
-        if (rate - 1.0).abs() > 1e-4 || pitch_active {
+        let processed_join = (rate - 1.0).abs() > 1e-4 || pitch_active;
+        if processed_join {
             if rec.voiced() && rec.b0 > 0 {
                 let fallback_period = ((24000.0 / rec.b0 as f32).round() as usize).max(24);
                 src = psola::tdpola(&src, self.voice.sample_rate, rate, pf, fallback_period);
@@ -614,7 +639,41 @@ impl<'a> SynthesisSession<'a> {
                 }
             }
         }
-        let is_processed = (rate - 1.0).abs() > 1e-4 || pitch_active;
+        // Small per-phone prosodic amplitude contrast: stressed vowels lift
+        // and unstressed vowels settle, restoring natural word/syllable
+        // dynamics that the corpus concatenation and gentle AGC flatten.  The
+        // male voice has the largest reference dynamics gap and takes the
+        // widest, still conservative, swing.
+        if is_any_vowel {
+            let db = match self.voice.kind {
+                crate::voice::VoiceKind::Yar => {
+                    if stress {
+                        2.0
+                    } else {
+                        -1.0
+                    }
+                }
+                crate::voice::VoiceKind::Kira => {
+                    if stress {
+                        1.3
+                    } else {
+                        -0.7
+                    }
+                }
+                crate::voice::VoiceKind::Mila => {
+                    if stress {
+                        0.8
+                    } else {
+                        -0.5
+                    }
+                }
+            };
+            let g = 10.0f32.powf(db / 20.0);
+            for s in &mut src {
+                *s *= g;
+            }
+        }
+        let is_processed = processed_join;
         if std::env::var_os("LUMEN_TRACE_RATE").is_some() {
             eprintln!(
                 "RATE i={} sym={} voiced={} n_src={} n_out={} rate={:.3} pf={:.3} processed={}",
@@ -670,19 +729,16 @@ impl<'a> SynthesisSession<'a> {
             self.pending.extend_from_slice(&src);
             self.fade_in_next = false;
         } else if is_processed {
-            // Preserve exact duration when rate/pitch controls are active: use
-            // short non-overlapping sine fades at every splice point.  This
-            // also removes the phase jump between independently PSOLA-synthesized
-            // phone segments even when their source slices are adjacent.
-            // Keep splice fades short relative to the (possibly compressed)
-            // phone so high-rate consonants and bursts are not attenuated.
-            let smooth = if pitch_active {
-                96usize
-            } else {
-                (src.len() / 12).clamp(8, 48)
-            }
-            .min(self.pending.len().max(8));
-            psola::smooth_join_preserve(&mut self.pending, &src, smooth);
+            // De-click the boundary into the processed phone and append all
+            // samples (no zero-fade edge, no head trim) so timing is exact and
+            // independently PSOLA/WOLA-rendered phones meet smoothly.
+            psola::declick_join(&self.pending, &mut src, 24);
+            self.pending.extend_from_slice(&src);
+        } else if self.prev_processed {
+            // The previous phone was processed with natural edges; de-click
+            // the transition into this raw phone without trimming its onset.
+            psola::declick_join(&self.pending, &mut src, 24);
+            self.pending.extend_from_slice(&src);
         } else if contiguous {
             // Source slices are adjacent in the decoded corpus; append directly
             // to keep the original coarticulation and exact duration.
@@ -769,6 +825,7 @@ impl<'a> SynthesisSession<'a> {
         } else {
             self.prev_contiguous_eligible = true;
         }
+        self.prev_processed = pause_ms == 0 && is_processed;
         // If the next phone is not the chain successor, its crossfade will
         // overwrite the tail; keeping a holdback buffer makes that safe.
         self.src_buf = src;

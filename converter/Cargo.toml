@@ -1,6 +1,6 @@
 [package]
 name = "lumen-convert"
-version = "0.1.1"
+version = "0.1.2"
 edition = "2021"
 description = "lumen: optional local importer for user-supplied legacy voice archives"
 license = "MIT OR Apache-2.0"

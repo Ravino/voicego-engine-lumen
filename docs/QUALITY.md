@@ -17,9 +17,11 @@ Russian packs installed.  No live audio device or daemon is involved.
    bonuses.  Candidate scoring runs in parallel across phones and is
    deterministic for any thread count.
 3. **Rendering** (`pipeline.rs`, `psola.rs`): TD-PSOLA for pitch and voiced
-   rate changes, WSOLA for time scaling, configurable crossfade/smooth joins,
-   voice-calibrated question contours and phrase-final lengthening.  Short
-   phones are protected by per-class perceptual duration floors at high rate.
+   rate changes with reflected source edges (no zero-weight fallback or edge
+   fades), WSOLA for time scaling, de-click bridges at processed phone joins,
+   crossfade joins for raw slices, voice-calibrated prosody contours and
+   phrase-final lengthening.  Short phones are protected by per-class
+   perceptual duration floors at high rate.
 4. **Timbre and polish** (`style.rs`, `polish.rs`): optional formant shift,
    EQ/breath controls or calibrated presets; final streaming high-shelf,
    de-esser, leveler and soft limiter.  Polish preserves sample length and is
@@ -42,9 +44,11 @@ Russian packs installed.  No live audio device or daemon is involved.
   `b0` baseline with realistic b0-per-semitone scaling.
 - Short clitic words (`в`, `с`, `к`) get voice-specific level calibration;
   per-class duration floors keep short consonants intelligible under speed-up.
-- Non-contiguous joins crossfade; pitch-active joins use longer fades to
-  prevent audible steps.  Streaming and offline synthesis produce the same
-  samples for matching options, independent of chunk size.
+- Non-contiguous raw joins crossfade (with matched-phase alignment); joins
+  into or out of a processed (PSOLA/WSOLA) phone use a 24-sample raised-cosine
+  de-click bridge that matches the boundary sample without trimming either
+  phone, preserving exact duration.  Streaming and offline synthesis produce
+  the same samples for matching options, independent of chunk size.
 
 ## Speech-rate policy
 
@@ -182,7 +186,7 @@ vectors byte-for-byte, and preserve historical labeled-to-labeled successor
 links.  Converter output for yar was verified byte-identical to its installed
 pack (`index.bin`, `features.bin`, `corpus.pcm`).
 
-## Clarity and roboticity residuals
+## Clarity and roboticity residuals (0.1.1)
 
 Fresh 27-phrase objective reference harness runs on yar_premium,
 kira_premium and mila_premium passed 27/27 phrase checks (alignment, word
@@ -193,13 +197,40 @@ and `tools/rate_quality.py` (rates 0.5-8 on yar_premium) were run as
 diagnostics, with no hard clipping or rate collapse.
 
 Residual clarity gaps are concentrated in the female profiles: kira/mila
-MFCC/env p95 are about 9-12% above the reference captures, with higher
-short/full high-frequency energy and shimmer and non-contiguous join envelope
-variation; yar is closer to reference.  A stronger -2 dB high shelf was
-tested during prior development and produced no meaningful shimmer/d2/flux gain,
-so it was reverted.  Further female join/HF tuning is deliberately deferred
-to a follow-up rather than changing the calibrated selection/join path in
-this release.
+MFCC/env p95 were about 9-12% above the reference captures in 0.1.1, with
+higher short/full high-frequency energy and shimmer.  A stronger -2 dB high
+shelf was tested during prior development and produced no meaningful
+shimmer/d2/flux gain, so it was reverted.
+
+## Clarity and prosody pass (0.1.2)
+
+- TD-PSOLA reflects source indices past either edge instead of dropping
+  out-of-range grain samples (zero-weight fallback), and the tiny tail/edge
+  fades in TD-PSOLA and WSOLA are removed so processed slices keep full OLA
+  coverage and exact edges.  Processed-phone joins and the transition back to
+  a raw phone use `psola::declick_join`, a duration-preserving raised-cosine
+  bridge, instead of per-splice sine fades.
+- Prosody tuning: multi-phrase statement downstep and per-voice declination,
+  exclamatory first-phrase onset/accent, stronger first and secondary phrase
+  accents, per-voice short-list contour gains and pacing, a small per-phone
+  vowel amplitude contrast (stressed lift / unstressed settle), question
+  contour restrained to voiced phones, and selection duration shortening floor
+  `0.85`.
+- New `tools/crackle_detect.py` scans `LUMEN_TRACE_PHONES` boundaries and the
+  last ~7 ms of processed phones for single-sample steps; integration tests
+  cover TD-PSOLA edge continuity, `declick_join`, and clean story/early-stream
+  renders.  On a fresh 199-phone story, 0.1.1 produced 1/15/29 detector events
+  for yar/kira/mila premium, while 0.1.2 produces 0/0/0; fresh long questions
+  (77-79 phones) and early-stream long story also report 0 events, and all 12
+  reference story/question/long renders report 0.
+- Objective reference check with the same 9-phrase harness and local
+  reference captures: 27/27 phrase checks and 33 persona checks pass (DTW max
+  2.54/3.11/3.45, frame cosine min 0.647/0.631/0.649, envelope correlation min
+  0.992/0.996/0.980 for yar/kira/mila).  Mean F0 range matches references
+  (10.01 vs 9.86, 10.90 vs 10.58, 10.29 vs 10.24 semitones; mean median-F0
+  offset 0.52/0.93/1.11 st, max 1.90/3.60/2.30 st), and pause counts/mean
+  durations stay close across story, question and long-number phrases.  Voice
+  pack data is never committed or bundled.
 
 ## Verification coverage
 
@@ -210,13 +241,15 @@ this release.
 - With packs installed, integration tests verify streaming/offline equality,
   chunk invariance, cancellation, rate floors and saturation, pack discovery
   invariants (`unit_count >= 2`, valid slices), modal pitch selection on
-  `mila`, persona presets, polish length preservation and question contours.
+  `mila`, persona presets, polish length preservation, question contours and
+  crackle-detector cleanliness on story and early-stream renders.
 - `scripts/make_synthetic_pack.py` generates valid fixture packs from code
   (one short record per printable ASCII symbol) for C ABI smoke tests without
   private data.  `scripts/ffi_c_test.sh` runs `ffi_smoke` on synthetic or real
   packs, and runs the full `ffi_params` matrix when real packs are available.
-- `tools/` contains stdlib-only diagnostics for clicks/dips, metallic
-  modulation, roboticity, end-clip detection and rate quality.
+- `tools/` contains stdlib-only diagnostics for boundary/processed-tail
+  crackle, clicks/dips, metallic modulation, roboticity, end-clip detection
+  and rate quality.
 
 ## Known limitations
 
@@ -233,8 +266,9 @@ this release.
 - Complete unlabeled groups recovered by inference are fallbacks, not a
   substitute for labelled coverage; dangling single half-unit fragments are
   still skipped.
-- Female profile join-envelope/high-frequency brightness residuals relative
-  to the reference captures remain (kira/mila MFCC/env p95 roughly +9-12%);
-  join/HF tuning is deferred.
+- Female profile high-frequency brightness residuals relative to the
+  reference captures remain (kira/mila MFCC/env p95 were roughly +9-12% in
+  0.1.1); 0.1.2 adds edge reflection, de-click joins and prosody tuning but
+  does not change the EQ/high-band path.
 - Early streaming is opt-in because phrase splitting can shift total duration
   by ~0.3-2.5% versus offline synthesis.

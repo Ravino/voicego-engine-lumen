@@ -1893,18 +1893,50 @@ fn compute_prosody(utt: &mut Utterance, text: &str, kind: VoiceKind) {
         // Phrase declination: wider than the original monotone contour, with
         // a slight convex shape (slower fall near the start, steeper near the
         // phrase end), matching natural statement declination.
+        // Statement phrases step down across the utterance so multi-sentence
+        // text does not reset to the same high onset at every pause.  Female
+        // voices already span a reference-like range and take a gentler step.
+        let downstep = if is_question || list_like || n_phr <= 2 {
+            0.0
+        } else {
+            match kind {
+                VoiceKind::Yar | VoiceKind::Kira => 0.42 * pi as f32,
+                VoiceKind::Mila => 0.14 * pi as f32,
+            }
+        };
+        let decl = if is_question {
+            2.15
+        } else {
+            match kind {
+                VoiceKind::Kira if n_phr <= 2 && !text.contains('!') => 2.15,
+                VoiceKind::Kira => 2.65,
+                VoiceKind::Yar => 2.25,
+                VoiceKind::Mila => 2.15,
+            }
+        };
+        // An exclamatory first phrase carries a lifted onset and first accent.
+        let exclaim = !is_question && !list_like && pi == 0 && text.contains('!');
+        let (exclaim_start, exclaim_accent) = match kind {
+            VoiceKind::Yar => (0.45, 0.0),
+            VoiceKind::Kira => (0.50, 0.25),
+            VoiceKind::Mila => (0.15, 0.05),
+        };
         for i in a..=b {
             let t = (i - a) as f32 / len.max(1.0);
             let curve = 0.35 * t * (1.0 - t);
             // Statements start higher and fall across the phrase; questions
             // keep the lower neutral start because their terminal rise is
             // applied separately.
-            let start = if is_question { 0.35 } else { 0.75 };
-            let mut st = start - 2.15 * t + curve;
+            let start = if is_question {
+                0.35
+            } else {
+                0.75 - downstep + if exclaim { exclaim_start } else { 0.0 }
+            };
+            let mut st = start - decl * t + curve;
             if utt.stress[i] {
                 st += 0.55;
                 if Some(i) == first_stress {
-                    st += 0.12;
+                    st += 0.20 + if exclaim { exclaim_accent } else { 0.0 };
                 }
                 if Some(i) == last_stress && !(is_question && pi + 1 == n_phr) {
                     st += 0.22;
@@ -1913,7 +1945,7 @@ fn compute_prosody(utt: &mut Utterance, text: &str, kind: VoiceKind) {
             // Secondary phrase accents on non-initial/non-final stressed
             // vowels give the contour more natural excursions.
             if utt.stress[i] && Some(i) != first_stress && Some(i) != last_stress {
-                st += 0.10;
+                st += 0.18;
             }
             // Cap the base declination/accent contour everywhere (including
             // non-final phrases of a question) so only the terminal question
@@ -1980,6 +2012,18 @@ fn compute_prosody(utt: &mut Utterance, text: &str, kind: VoiceKind) {
                 as f32
                 / 255.0;
             utt.lengthen[i] *= 0.96 + 0.08 * h;
+        }
+    }
+    // Short number lists are paced differently per voice: Yar's item
+    // durations run slightly long against the reference, Kira's slightly short.
+    if list_like && n <= 16 {
+        let pace = match kind {
+            VoiceKind::Yar => 0.92,
+            VoiceKind::Kira => 1.12,
+            VoiceKind::Mila => 1.0,
+        };
+        for l in utt.lengthen.iter_mut() {
+            *l *= pace;
         }
     }
 }

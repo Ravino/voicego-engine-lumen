@@ -147,7 +147,7 @@ fn target_duration_ticks(sym: u8, stress: bool, st: &SymStat, lengthen: f32) -> 
     {
         target *= 1.18;
     }
-    target * lengthen.max(1.0)
+    target * lengthen.max(0.85)
 }
 
 #[inline]
