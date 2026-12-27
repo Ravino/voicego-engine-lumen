@@ -337,6 +337,7 @@ struct TempGroup {
     sym: u8,
     b0: u8,
     b1: u8,
+    inferred: bool,
     l1: u8,
     r1: u8,
     l2: u8,
@@ -454,6 +455,7 @@ fn build_units(data: &[u8], vf: &Dct, us: &Dct) -> Result<(Vec<TempGroup>, usize
     let mut stats_unlabeled = 0usize;
     let mut stats_conflict = 0usize;
     let mut stats_skipped = 0usize;
+    let mut pending_unlabeled: Vec<usize> = Vec::new();
 
     let mut process_chain = |chain: Vec<u32>, groups: &mut Vec<TempGroup>| {
         if chain.is_empty() {
@@ -530,16 +532,21 @@ fn build_units(data: &[u8], vf: &Dct, us: &Dct) -> Result<(Vec<TempGroup>, usize
             }
         }
         for gi in 0..m {
-            let Some(lab) = labels[gi] else { continue };
             let (ra, rb) = runs[gi];
             // A one-unit run is a dangling half-phone (chain boundary fragment,
             // common at some chain boundaries): it is not a complete phone and must never be
             // selected as a standalone unit (it produces clipped/stuttering
             // consonants).  Complete phones have two half-units (or more).
             if rb - ra < 2 {
-                stats_skipped += 1;
+                if labels[gi].is_some() {
+                    stats_skipped += 1;
+                }
                 continue;
             }
+            // Keep complete unlabeled groups as placeholders (sym 0); their
+            // symbol is inferred below from the fact that unit ids are sorted
+            // by symbol and labeled groups bracket every symbol's id range.
+            let lab = labels[gi].unwrap_or(0);
             let first = chain[ra] as usize;
             let last = chain[rb - 1] as usize;
             let s = &sym[first * rec..(first + 1) * rec];
@@ -573,6 +580,7 @@ fn build_units(data: &[u8], vf: &Dct, us: &Dct) -> Result<(Vec<TempGroup>, usize
                 sym: lab,
                 b0,
                 b1,
+                inferred: lab == 0,
                 l1: s[ctx_off],
                 r1: s[ctx_off + 1],
                 l2: s[ctx_off + 2],
@@ -584,6 +592,9 @@ fn build_units(data: &[u8], vf: &Dct, us: &Dct) -> Result<(Vec<TempGroup>, usize
                 unit_id0: first as u32,
                 unit_count: (rb - ra) as u32,
             });
+            if lab == 0 {
+                pending_unlabeled.push(idx);
+            }
             let _ = last;
             raw_temp[gi] = Some(idx);
         }
@@ -591,7 +602,15 @@ fn build_units(data: &[u8], vf: &Dct, us: &Dct) -> Result<(Vec<TempGroup>, usize
             if let Some(idx) = raw_temp[gi] {
                 if gi + 1 < m {
                     if let Some(nx) = raw_temp[gi + 1] {
-                        groups[idx].next_temp = Some(nx);
+                        // Preserve the historical labeled-to-labeled successor
+                        // links so adding inferred (previously skipped) units
+                        // does not perturb existing chain paths; inferred units
+                        // still link forward for contiguous synthesis when used.
+                        let cur_inferred = labels[gi].is_none();
+                        let next_inferred = labels[gi + 1].is_none();
+                        if cur_inferred || !next_inferred {
+                            groups[idx].next_temp = Some(nx);
+                        }
                     }
                 }
             }
@@ -626,8 +645,71 @@ fn build_units(data: &[u8], vf: &Dct, us: &Dct) -> Result<(Vec<TempGroup>, usize
         process_chain(chain, &mut groups);
     }
 
+    // Unit ids in each half are ordered by phone symbol (verified: labeled
+    // symbol id ranges are disjoint and sorted).  Infer skipped complete
+    // unlabeled groups from the nearest labeled symbol range by unit id.
+    let mut min_id = [u32::MAX; 256];
+    let mut max_id = [0u32; 256];
+    for g in &groups {
+        if g.sym != 0 {
+            let s = g.sym as usize;
+            min_id[s] = min_id[s].min(g.unit_id0);
+            max_id[s] = max_id[s].max(g.unit_id0);
+        }
+    }
+    let mut stats_inferred = 0usize;
+    let mut unresolved = 0usize;
+    for idx in pending_unlabeled {
+        let uid = groups[idx].unit_id0;
+        let mut best_sym = 0u8;
+        let mut best_dist = u64::MAX;
+        for s in 1..=255usize {
+            if min_id[s] > max_id[s] {
+                continue;
+            }
+            let d = if uid < min_id[s] {
+                (min_id[s] - uid) as u64
+            } else if uid > max_id[s] {
+                (uid - max_id[s]) as u64
+            } else {
+                0
+            };
+            if d < best_dist || (d == best_dist && best_sym == 0) {
+                best_dist = d;
+                best_sym = s as u8;
+            }
+        }
+        if best_sym != 0 {
+            groups[idx].sym = best_sym;
+            stats_inferred += 1;
+        } else {
+            unresolved += 1;
+        }
+    }
+    if unresolved > 0 {
+        // Defensive cleanup: drop unresolved placeholders and break links to them.
+        let old = std::mem::take(&mut groups);
+        let mut map = vec![usize::MAX; old.len()];
+        let mut new_groups = Vec::with_capacity(old.len());
+        for (i, g) in old.into_iter().enumerate() {
+            if g.sym != 0 {
+                map[i] = new_groups.len();
+                new_groups.push(g);
+            }
+        }
+        for g in &mut new_groups {
+            if let Some(nx) = g.next_temp {
+                g.next_temp = if map[nx] != usize::MAX {
+                    Some(map[nx])
+                } else {
+                    None
+                };
+            }
+        }
+        groups = new_groups;
+    }
     eprintln!(
-        "units={} rec={} ctx_off={} alph={} groups_labeled={} conflicts={} unlabeled={} skipped_single={}",
+        "units={} rec={} ctx_off={} alph={} groups_labeled={} conflicts={} unlabeled={} inferred={} unresolved={} skipped_single={}",
         n,
         rec,
         ctx_off,
@@ -635,6 +717,8 @@ fn build_units(data: &[u8], vf: &Dct, us: &Dct) -> Result<(Vec<TempGroup>, usize
         stats_labeled,
         stats_conflict,
         stats_unlabeled,
+        stats_inferred,
+        unresolved,
         stats_skipped
     );
     let _ = (&offs, &durs, &next, &prev);
@@ -681,6 +765,9 @@ fn write_index(
         }
         if g.unit_count >= 2 {
             flags |= 4;
+        }
+        if g.inferred {
+            flags |= 8;
         }
         buf.push(g.sym);
         buf.push(g.b0);
@@ -829,6 +916,20 @@ fn write_features(
     });
     if let Some(e) = errs.lock().unwrap().first() {
         return Err(format!("features: {e}"));
+    }
+    // Preserve the legacy effective feature layout for labeled records: the
+    // reader takes record i's first component from the stored f7 of the
+    // previous sorted record.  Inferred records (flag bit 3) inherit the
+    // previous labeled record's f7 so inserting them does not perturb any
+    // existing record's effective feature vector.
+    let mut last_labeled_f7 = 0.0f32;
+    for k in 0..n {
+        let inferred = groups[order[k]].inferred;
+        if inferred {
+            feats[k * FEAT_DIM + 7] = last_labeled_f7;
+        } else {
+            last_labeled_f7 = feats[k * FEAT_DIM + 7];
+        }
     }
     for v in &feats {
         out.extend_from_slice(&v.to_le_bytes());

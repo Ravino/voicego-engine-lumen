@@ -93,11 +93,17 @@ Measured on `yar` with the sentence above (`ffi_params` matrix, 22050 Hz):
 
 - Offline and streaming synthesis match sample-for-sample for matching
   options; chunk sizes 64/128/256/1024/4096/8192 produce identical PCM.
+- Opt-in `LUMEN_TTS_PARAM_EARLY_STREAM` (`0x200`, CLI `--early-stream 1`)
+  selects/renders phrase by phrase for low first-chunk latency on long text.
+  It can change total duration slightly (see below); normal streaming stays
+  byte-identical to offline.
 - `threads` 1/2/4/8 produce identical PCM (deterministic selection).
 - Plain cancellation and cancellation before run return `CANCELLED`; chunks
-  are full `chunk_samples` except the final partial chunk.
-- 48 kHz output preserves duration (ratio 2.1769 = 48000/22050) and uses a
-  windowed-sinc resampler.
+  are full `chunk_samples` except the final partial chunk.  Early mode also
+  bounds concurrent cancellation latency to one phrase.
+- 48 kHz output preserves duration (ratio 2.1769 = 48000/22050), caches/shared
+  sinc tables per rate pair and uses the runtime-dispatched SIMD dot product
+  for interior resampler taps.
 - The C ABI's shared library links only `libc`, `libm` and `libgcc_s` and
   exports only `lumen_*` symbols.
 
@@ -119,6 +125,81 @@ These figures depend on the installed pack size and host cache state.  The
 selection hot path uses a bounded top-K heap and reusable scratch buffers;
 render and selection allocations per short phrase are small (about 1.4-1.8 MB
 per phrase in this benchmark).
+
+## Streaming latency, 48 kHz resampling and allocation probe (0.1.1)
+
+`tests/c/ffi_stream_bench.c` (via `scripts/stream_bench.sh`) measures
+first-chunk/total latency p50/p95 and cancellation on short and long Russian
+texts.  Measurements below were taken on Linux x86-64 with AVX2 release
+builds while the shared host had load average 4-13, so absolute times are
+higher than an idle host; the relative early-stream behavior is stable.
+
+| case (voice/rate) | normal first p50/p95 | early first p50/p95 | normal total p50 | early total p50 | early dur diff |
+|---|---:|---:|---:|---:|---:|
+| yar_premium short 22050 | 6.85/9.58 ms | 3.61/6.68 ms | 11.08 ms | 10.86 ms | +2.49% |
+| yar_premium short 48000 | 8.56/11.19 ms | 4.68/5.82 ms | 17.23 ms | 18.11 ms | +2.49% |
+| yar_premium long 22050 | 45.08/61.52 ms | 1.02/1.19 ms | 75.00 ms | 50.05 ms | -0.75% |
+| yar_premium long 48000 | 40.19/68.02 ms | 3.63/4.60 ms | 111.89 ms | 185.37 ms | -0.75% |
+| kira_premium long 22050 | 77.94/104.60 ms | 4.28/10.09 ms | 131.32 ms | 205.29 ms | -0.14% |
+| kira_premium long 48000 | 97.37/159.55 ms | 3.22/6.05 ms | 237.68 ms | 261.89 ms | -0.14% |
+| mila_premium long 22050 | 114.13/134.98 ms | 2.88/5.45 ms | 169.57 ms | 196.23 ms | +0.15% |
+| mila_premium long 48000 | 49.54/70.44 ms | 2.23/2.51 ms | 127.05 ms | 148.74 ms | +0.15% |
+
+Early streaming cut long-text first-chunk latency from 40-114 ms to 1-4 ms
+p50 at both 22050 and 48000 Hz, with duration differences from -0.75% to
++2.49% across the benchmarked cases (the C/Rust parameter tests assert <3%
+on their long text and measured 0.75%).  Total synthesis time stays well
+above real time (RTF ~200-980x on this host).  Concurrent
+`lumen_tts_stream_cancel` 1 ms after start on long text improved from
+38.59/72.26 ms (normal) to 0.08/0.18 ms (early) p50/p95 at 22050 for
+yar_premium, 42.15/60.43 -> 0.01/0.08 ms at 48000; kira_premium
+88.66/104.92 -> 0.44/0.77 ms and mila_premium 59.62/130.73 -> 1.75/3.72 ms
+at 22050.  Callback-return and callback-issued cancel latency stayed
+0.001-0.004 ms p50/p95 in all cases.
+
+48 kHz streaming uses the cached `StreamResampler` table and SIMD interior
+dot product; `tests/c/ffi_params.c` checks the 2.1769 sample ratio, valid
+output at 22050/48000, and early+48000 formats.  The FFI stream reuses its
+callback S16 scratch vector, so normal streaming does not allocate per
+callback after warm-up.  The CLI `--stream-bench` allocation probe on a long
+early-stream phrase reported session setup 466 allocations/131 KB, first
+chunk 4 allocations, and post-first 320 allocations/1212 KB over 464 chunks
+(max 57 allocations in one chunk); this is bounded render/selection scratch,
+not a strict zero-allocation guarantee.
+
+## Allophone inference coverage
+
+`lumen-convert` now recovers complete unlabeled phone groups by assigning the
+nearest labeled symbol unit-id range and marks them with `flags` bit 3.
+Inferred counts in the six test packs were yar/kira/mila 166/46/65 and
+yar_premium/kira_premium/mila_premium 166/79/65, with `unresolved=0`; all
+records still have `unit_count >= 2`.  Dangling single half-unit fragments
+remain skipped because they produce clipped or stuttering consonants.
+Inferred records are excluded from per-symbol duration/pitch statistics and
+voiced counts, carry a +5 fallback selection cost, inherit the previous
+labeled record's stored feature slot to preserve old effective feature
+vectors byte-for-byte, and preserve historical labeled-to-labeled successor
+links.  Converter output for yar was verified byte-identical to its installed
+pack (`index.bin`, `features.bin`, `corpus.pcm`).
+
+## Clarity and roboticity residuals
+
+Fresh 27-phrase objective reference harness runs on yar_premium,
+kira_premium and mila_premium passed 27/27 phrase checks (alignment, word
+clarity/gaps, DTW log-mel/envelope similarity, dips/flux/clicks, shimmer/d2,
+F0 and high-band limits).  `tools/end_clip_detect.py` flagged 0/27 renders;
+`tools/glitch_detect.py`, `tools/metallic_detect.py`, `tools/robotic_detect.py`
+and `tools/rate_quality.py` (rates 0.5-8 on yar_premium) were run as
+diagnostics, with no hard clipping or rate collapse.
+
+Residual clarity gaps are concentrated in the female profiles: kira/mila
+MFCC/env p95 are about 9-12% above the reference captures, with higher
+short/full high-frequency energy and shimmer and non-contiguous join envelope
+variation; yar is closer to reference.  A stronger -2 dB high shelf was
+tested during prior development and produced no meaningful shimmer/d2/flux gain,
+so it was reverted.  Further female join/HF tuning is deliberately deferred
+to a follow-up rather than changing the calibrated selection/join path in
+this release.
 
 ## Verification coverage
 
@@ -149,3 +230,11 @@ per phrase in this benchmark).
 - The optional importer supports the archive layouts implemented in
   `converter/`; other legacy layouts require additional import logic.  It
   requires the system `libopus.so.0` runtime for the Opus-coded variant.
+- Complete unlabeled groups recovered by inference are fallbacks, not a
+  substitute for labelled coverage; dangling single half-unit fragments are
+  still skipped.
+- Female profile join-envelope/high-frequency brightness residuals relative
+  to the reference captures remain (kira/mila MFCC/env p95 roughly +9-12%);
+  join/HF tuning is deferred.
+- Early streaming is opt-in because phrase splitting can shift total duration
+  by ~0.3-2.5% versus offline synthesis.

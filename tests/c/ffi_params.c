@@ -18,6 +18,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
+#include <time.h>
 #include <unistd.h>
 
 #define PI 3.14159265358979323846
@@ -35,14 +36,20 @@ typedef struct {
     int bad;
     int stop_after;
     int max_chunk;
+    double t0_ms, first_ms, total_ms;
 } Buf;
 
 static void buf_free(Buf *b) { free(b->s); memset(b, 0, sizeof(*b)); }
+static double now_ms(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (double)ts.tv_sec * 1000.0 + (double)ts.tv_nsec / 1e6;
+}
 
 static int on_pcm(void *ud, const int16_t *samples, size_t count, uint32_t rate) {
     Buf *b = (Buf *)ud;
     if (samples == NULL || count == 0) { b->bad = 1; return 1; }
-    if (b->callbacks == 0) b->first_rate = rate;
+    if (b->callbacks == 0) { b->first_rate = rate; b->first_ms = now_ms() - b->t0_ms; }
     b->rate = rate;
     if (b->callbacks == 0 || (int)count > b->max_chunk) b->max_chunk = (int)count;
     if (b->n + count > b->cap) {
@@ -64,7 +71,9 @@ static int render(lumen_tts_engine *eng, lumen_tts_params *p, Buf *b, char *err,
     lumen_tts_stream *s = lumen_tts_stream_new(eng, p, err, errlen);
     if (!s) return -1;
     uint32_t sr = lumen_tts_stream_sample_rate(s);
+    b->t0_ms = now_ms();
     int rc = lumen_tts_stream_run(s, on_pcm, b, err, errlen);
+    b->total_ms = now_ms() - b->t0_ms;
     b->rate = rc == LUMEN_TTS_OK ? b->rate : b->rate;
     if (b->first_rate == 0) b->first_rate = sr;
     lumen_tts_stream_free(s);
@@ -569,6 +578,46 @@ int main(int argc, char **argv) {
     RESET(); basep.output_rate = 44100;
     CHECK(lumen_tts_stream_new(eng, &basep, err, sizeof(err)) == NULL && strstr(err, "output_rate") != NULL,
           "unsupported output_rate should error: %s", err);
+
+    /* early_stream flag: phrase-wise lazy selection lowers first-chunk time on
+       long text; 22050/48000 rates and output format remain valid. */
+    {
+        const char *long_text =
+            "Здравствуйте! Сегодня двадцать седьмое декабря две тысячи двадцать шестого года. "
+            "На улице минус пять градусов, а вечером ожидается небольшой снег и сильный ветер. "
+            "Мне нужно узнать точное время, пожалуйста, подскажите, который сейчас час. "
+            "После обеда мы пойдём гулять в парк, если погода останется хорошей. "
+            "Потом мы вернёмся домой и будем пить горячий чай с лимоном и мёдом. "
+            "Завтра утром нужно рано встать и успеть на первый поезд в центр города. "
+            "Вечером мы посмотрим интересный фильм и обсудим все новости этого дня. "
+            "В выходные друзья пригласили нас на дачу, где уже расцвели яблони и сирень. "
+            "Мы возьмём с собой книги, тёплую одежду и небольшой термос с кофе. "
+            "Пожалуйста, не забудьте закрыть окно перед выходом из дома!";
+        RESET(); basep.text = long_text;
+        Buf lnorm; CHECK(render_ok(eng, &basep, &lnorm, errbuf, sizeof(errbuf), "long normal"), "long normal");
+        RESET(); basep.text = long_text; basep.flags = LUMEN_TTS_PARAM_EARLY_STREAM;
+        Buf learly; CHECK(render_ok(eng, &basep, &learly, errbuf, sizeof(errbuf), "long early"), "long early");
+        CHECK(learly.n > 100000 && learly.rate == 22050 && learly.callbacks > 0, "early format");
+        double ediff = fabs((double)learly.n - (double)lnorm.n) / (double)lnorm.n;
+        CHECK(ediff < 0.03, "early duration differs %.2f%%", ediff * 100.0);
+        CHECK(buf_peak(&learly) < 1.0 && hard_clip_count(&learly) == 0 && buf_rms(&learly) > 0.05,
+              "early artifacts");
+        CHECK(learly.first_ms < lnorm.first_ms + 5.0,
+              "early first chunk %.2fms vs normal %.2fms", learly.first_ms, lnorm.first_ms);
+        printf("early_stream long: n=%zu dur=%.2fs first_ms=%.2f (normal %.2f) total_ms=%.2f dur_diff=%.2f%%\n",
+               learly.n, (double)learly.n / 22050.0, learly.first_ms, lnorm.first_ms,
+               learly.total_ms, ediff * 100.0);
+        buf_free(&lnorm); buf_free(&learly);
+        RESET(); basep.text = long_text; basep.flags = LUMEN_TTS_PARAM_EARLY_STREAM;
+        basep.output_rate = 48000;
+        Buf le48; CHECK(render_ok(eng, &basep, &le48, errbuf, sizeof(errbuf), "long early 48k"), "long early 48k");
+        CHECK(le48.rate == 48000 && le48.n > 300000 && le48.first_rate == 48000, "early 48k format");
+        CHECK(buf_peak(&le48) < 1.0 && hard_clip_count(&le48) == 0, "early 48k artifacts");
+        printf("early_stream 48k: samples=%zu bytes=%zu callbacks=%zu first_ms=%.2f\n",
+               le48.n, le48.bytes, le48.callbacks, le48.first_ms);
+        buf_free(&le48);
+        RESET();
+    }
 
     /* chunk_samples: identical PCM, chunk contract, clamping. */
     uint32_t chunks[] = {64, 128, 256, 1024, 4096, 8192};

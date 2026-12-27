@@ -7,7 +7,9 @@
 //! and cheap relative to synthesis.
 
 use crate::simd;
+use std::collections::HashMap;
 use std::f64::consts::PI;
+use std::sync::{Arc, Mutex, OnceLock};
 
 pub const TAPS: usize = 32;
 const PHASES: usize = 512;
@@ -29,49 +31,71 @@ fn sinc(x: f64) -> f64 {
     }
 }
 
+type SincTableCache = Mutex<HashMap<(u32, u32), Arc<Vec<f32>>>>;
+
+fn table_cache() -> &'static SincTableCache {
+    static CACHE: OnceLock<SincTableCache> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// Build or reuse the fractional-phase sinc coefficient table for a rate
+/// pair.  The table is immutable and shared across streams/engines, avoiding
+/// repeated trig/table work on every C ABI stream create (notably 48 kHz).
+fn sinc_table(in_rate: u32, out_rate: u32) -> Arc<Vec<f32>> {
+    let key = (in_rate, out_rate);
+    if let Ok(cache) = table_cache().lock() {
+        if let Some(t) = cache.get(&key) {
+            return Arc::clone(t);
+        }
+    }
+    let ratio = out_rate as f64 / in_rate as f64;
+    let cut = ratio.min(1.0) * 0.94;
+    let half = (TAPS / 2) as f64;
+    let mut table = vec![0.0f32; PHASES * TAPS];
+    for ph in 0..PHASES {
+        let frac = ph as f64 / PHASES as f64;
+        let mut sum = 0.0f64;
+        let row = &mut table[ph * TAPS..(ph + 1) * TAPS];
+        for (m, slot) in row.iter_mut().enumerate() {
+            // Distance from fractional output position to tap m:
+            // taps cover floor(t)-half+1 ..= floor(t)+half.
+            let d = frac + half - 1.0 - m as f64;
+            let w = blackman_harris((d / half + 1.0) * 0.5) * sinc(cut * d) * cut;
+            *slot = w as f32;
+            sum += w;
+        }
+        if sum.abs() > 1e-12 {
+            let inv = (1.0 / sum) as f32;
+            for w in row.iter_mut() {
+                *w *= inv;
+            }
+        }
+    }
+    let arc = Arc::new(table);
+    if let Ok(mut cache) = table_cache().lock() {
+        cache.insert(key, Arc::clone(&arc));
+    }
+    arc
+}
+
 /// Precomputed fractional-phase sinc coefficient table for a source/target
-/// rate pair.  Construct once per output configuration; `process` is pure.
+/// rate pair.  `process` is pure.
 pub struct SincResampler {
     in_rate: u32,
     out_rate: u32,
     step: f64,
     /// PHASES rows of TAPS weights (each normalized to unity DC gain).
-    table: Vec<f32>,
+    table: Arc<Vec<f32>>,
 }
 
 impl SincResampler {
     pub fn new(in_rate: u32, out_rate: u32) -> Self {
         assert!(in_rate > 0 && out_rate > 0, "sample rates must be > 0");
-        let ratio = out_rate as f64 / in_rate as f64;
-        // Cutoff relative to source Nyquist.  Downsampling must roll off below
-        // the target Nyquist; a small guard keeps transition-band aliases out.
-        let cut = ratio.min(1.0) * 0.94;
-        let half = (TAPS / 2) as f64;
-        let mut table = vec![0.0f32; PHASES * TAPS];
-        for ph in 0..PHASES {
-            let frac = ph as f64 / PHASES as f64;
-            let mut sum = 0.0f64;
-            let row = &mut table[ph * TAPS..(ph + 1) * TAPS];
-            for m in 0..TAPS {
-                // Distance from fractional output position to tap m:
-                // taps cover floor(t)-half+1 ..= floor(t)+half.
-                let d = frac + half - 1.0 - m as f64;
-                let w = blackman_harris((d / half + 1.0) * 0.5) * sinc(cut * d) * cut;
-                row[m] = w as f32;
-                sum += w;
-            }
-            if sum.abs() > 1e-12 {
-                let inv = (1.0 / sum) as f32;
-                for w in row.iter_mut() {
-                    *w *= inv;
-                }
-            }
-        }
         Self {
             in_rate,
             out_rate,
             step: in_rate as f64 / out_rate as f64,
-            table,
+            table: sinc_table(in_rate, out_rate),
         }
     }
 
@@ -241,7 +265,7 @@ pub struct StreamResampler {
     in_rate: u32,
     out_rate: u32,
     step: f64,
-    table: Vec<f32>,
+    table: Arc<Vec<f32>>,
     buf: Vec<f32>,
     /// Global input index corresponding to `buf[0]`.
     buf_start: usize,
@@ -254,32 +278,11 @@ pub struct StreamResampler {
 impl StreamResampler {
     pub fn new(in_rate: u32, out_rate: u32) -> Self {
         assert!(in_rate > 0 && out_rate > 0, "sample rates must be > 0");
-        let ratio = out_rate as f64 / in_rate as f64;
-        let cut = ratio.min(1.0) * 0.94;
-        let half = (TAPS / 2) as f64;
-        let mut table = vec![0.0f32; PHASES * TAPS];
-        for ph in 0..PHASES {
-            let frac = ph as f64 / PHASES as f64;
-            let mut sum = 0.0f64;
-            let row = &mut table[ph * TAPS..(ph + 1) * TAPS];
-            for m in 0..TAPS {
-                let d = frac + half - 1.0 - m as f64;
-                let w = blackman_harris((d / half + 1.0) * 0.5) * sinc(cut * d) * cut;
-                row[m] = w as f32;
-                sum += w;
-            }
-            if sum.abs() > 1e-12 {
-                let inv = (1.0 / sum) as f32;
-                for w in row.iter_mut() {
-                    *w *= inv;
-                }
-            }
-        }
         Self {
             in_rate,
             out_rate,
             step: in_rate as f64 / out_rate as f64,
-            table,
+            table: sinc_table(in_rate, out_rate),
             buf: Vec::new(),
             buf_start: 0,
             total_in: 0,
@@ -341,20 +344,34 @@ impl StreamResampler {
             let ph = ((frac * PHASES as f64).round() as usize).min(PHASES - 1);
             let row = &self.table[ph * TAPS..(ph + 1) * TAPS];
             let first = base as i64 - (half as i64 - 1);
-            let mut acc = 0.0f32;
-            for (m, &w) in row.iter().enumerate() {
-                let idx = first + m as i64;
-                if idx < 0 || idx >= self.total_in as i64 {
-                    continue;
+            // Fast interior path: all TAPS input samples are contiguous in the
+            // retained streaming buffer and inside the input.  Use the same
+            // SIMD dot kernel as the offline SincResampler (AVX2/SSE2/NEON).
+            let rel = first - self.buf_start as i64;
+            let acc = if rel >= 0
+                && rel + TAPS as i64 <= self.buf.len() as i64
+                && first >= 0
+                && first + TAPS as i64 <= self.total_in as i64
+            {
+                let start = rel as usize;
+                simd::dot_f32(&self.buf[start..start + TAPS], row)
+            } else {
+                let mut acc = 0.0f32;
+                for (m, &w) in row.iter().enumerate() {
+                    let idx = first + m as i64;
+                    if idx < 0 || idx >= self.total_in as i64 {
+                        continue;
+                    }
+                    let i = idx as usize;
+                    let v = if i < self.buf_start {
+                        0.0
+                    } else {
+                        self.buf.get(i - self.buf_start).copied().unwrap_or(0.0)
+                    };
+                    acc += v * w;
                 }
-                let i = idx as usize;
-                let v = if i < self.buf_start {
-                    0.0
-                } else {
-                    self.buf.get(i - self.buf_start).copied().unwrap_or(0.0)
-                };
-                acc += v * w;
-            }
+                acc
+            };
             out.push(acc);
             self.next_n += 1;
         }

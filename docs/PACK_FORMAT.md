@@ -109,7 +109,7 @@ Each 32-byte record:
 u8  sym          engine phone symbol byte
 u8  b0           source pitch log/period byte (0 = unvoiced/unknown)
 u8  b1           secondary pitch/voicing byte
-u8  flags        bit0 voiced, bit1 has_next, bit2 unit_count >= 2
+u8  flags        bit0 voiced, bit1 has_next, bit2 unit_count >= 2, bit3 inferred symbol
 u8  l1, r1       immediate left/right phone contexts (or '#' boundary)
 u8  l2, r2       outer left/right phone contexts
 u32 pcm_start    start frame in corpus.pcm
@@ -121,10 +121,14 @@ u32 unit_count   complete half-units in this record (>= 2 for selectable records
 ```
 
 Records are complete phone units; the importer skips dangling one-half runs at
-chain boundaries (`unit_count < 2`).  Corpus audio is 22.05 kHz mono signed
-16-bit PCM; a slice must satisfy `pcm_start + n_samples <= nsamples`.  The
-engine maps records to runtime-selected units with chain-continuation scoring,
-context/duration/pitch costs and a beam Viterbi search.
+chain boundaries (`unit_count < 2`).  Complete groups whose symbol label was
+missing are recovered by nearest labeled unit-id range and written with
+`flags` bit 3; the engine excludes them from duration/pitch statistics and
+voiced counts, penalizes them as fallbacks (+5 cost), and otherwise treats
+them as normal selectable complete units.  Corpus audio is 22.05 kHz mono
+signed 16-bit PCM; a slice must satisfy `pcm_start + n_samples <= nsamples`.
+The engine maps records to runtime-selected units with chain-continuation
+scoring, context/duration/pitch costs and a beam Viterbi search.
 
 ## Local importer
 

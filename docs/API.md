@@ -26,8 +26,12 @@ lumen-tts (--voice-dir DIR | [--voices-dir DIR] --voice ID) --text TEXT
   preserved.
 - `--early-stream 1` selects/renders phrase by phrase at pause boundaries
   (>= 90 ms), lowering first-chunk latency on long text; the default selects
-  the whole utterance before rendering.  `--stream-bench REPS` prints
-  first-chunk p50/p95/max and total latency.
+  the whole utterance before rendering and matches offline output.  Early
+  mode is opt-in because the pause split can change total duration by about
+  0.3-2.5% versus offline (commonly < 1% on long text); it does not change
+  the output format or rate.  `--stream-bench REPS` prints first-chunk
+  p50/p95/max and total latency plus an allocation probe (session setup,
+  first chunk, post-first chunks, maximum per chunk).
 - `--enhancer WEIGHTS --enhancer-strength S` enables the optional local
   spectral-envelope MLP prototype (`neural.rs`); `--dsp-smooth S` runs the
   classical adjacent-frame comparison smoother.  Both are off by default.
@@ -99,6 +103,7 @@ p.rate = 1.0f;
 p.pitch_semitones = 0.0f;
 p.tone = 1.0f;
 p.output_rate = 48000;              /* 0/native 22050, 22050 or 48000 */
+p.flags = 0;                        /* opt-in: LUMEN_TTS_PARAM_EARLY_STREAM (0x200) */
 p.chunk_samples = 1024;             /* callback chunk, clamp [64,8192] */
 lumen_tts_stream *s = lumen_tts_stream_new(eng, &p, err, sizeof err);
 if (s) {
@@ -153,7 +158,8 @@ with the sentence «Сегодня прекрасная погода, и мы п
 | `dsp_smooth` | 0.0 | clamp `[0, 1]` | `[0, 0.5]` | Classical adjacent-frame spectral smoother; `>0` buffers the utterance; RMS difference vs base 0.0026/0.0047/0.0075 at 0.25/0.5/1.0, same length, no artifacts. |
 | `duration_scale` | 1.15 | `<=0`/non-finite->1.15; clamp `[0.25, 4]` | `[0.9, 1.5]` | Unit duration scaling, not tempo; subtle and saturates near 1.5: 0.75->4.703 s, 1.15->4.888, 1.3->4.920, 1.5->4.927.  Use `rate` for tempo changes. |
 | `preset` / `persona` | neutral | canonical + aliases below; unknown name errors listing available | neutral or calibrated presets | `preset` wins; `persona` is used only when `preset` is NULL/empty.  Canonical (`lumen_tts_preset_names()`): `neutral,warm,bright,soft,young,deep,radio,resonant,whisper,velvet,warmbreath,softlow`.  Aliases: `none`/`default`->neutral, `youthful`->young, `smooth`->velvet, `warm+breath`/`warm-breath`/`warm_breath`->warmbreath, `soft+low`/`soft-low`/`soft_low`->softlow.  All 12 presets render clean (peaks < 1, no hard clips); aliases byte-identical to canonical; a non-neutral style field or its flag bit overrides the preset value. |
-| `output_rate` | 0 | `0`/native (22050 for all shipped packs), `22050`, or `48000`; other values error | 22050 or 48000 | 0/native = 22050.  48000 path emits samples at ratio 2.1769 (= 48000/22050), duration preserved via stateful windowed-sinc `StreamResampler` (~16 input-sample lookahead). |
+| `output_rate` | 0 | `0`/native (22050 for all shipped packs), `22050`, or `48000`; other values error | 22050 or 48000 | 0/native = 22050.  48000 path emits samples at ratio 2.1769 (= 48000/22050), duration preserved via stateful windowed-sinc `StreamResampler` (~16 input-sample lookahead) using the runtime-dispatched SIMD dot-product kernel for interior taps and shared cached sinc tables per rate pair. |
+| `flags` `EARLY_STREAM` | off | `0x200` | off; on for long interactive text | Opt-in phrase-wise lazy selection/emission: the first callback is emitted after the first phrase is selected/rendered instead of the whole utterance.  First-chunk latency on long text drops from tens of milliseconds to ~1-4 ms (see `QUALITY.md`), and concurrent cancellation is bounded to one phrase.  Duration may differ ~0.3-2.5% from offline due to phrase/pause splitting; 22050/48000 formats are unchanged.  Off by default keeps normal streaming PCM byte-identical to offline. |
 | `chunk_samples` | 0->1024 | clamp `[64, 8192]` | 512-4096 | Max callback samples (final chunk partial); 64/128/256/1024/4096/8192 produce byte-identical PCM; 0->1024, 1->64, 100000->8192; callback count = ceil(samples/chunk). |
 | `threads` | 0 (engine default, CPUs capped 8) | `>0` clamped to <= 64 | default or 1-8 | Selection worker threads; 1/2/4/8 produce byte-identical PCM (deterministic). |
 | `beam_width` | 0->32 | clamp `[1, 256]` | default 32 | Selection beam width; changes chosen units/lengths deterministically (8/64 tested clean); output differs from base without artifacts. |
@@ -207,7 +213,13 @@ Semantics and cancellation:
   Normalization and non-zero `dsp_smooth` buffer the full utterance before the
   first callback (order: normalize -> DSP -> resample -> renormalize -> volume
   -> S16 soft ceiling), while the default 22050/48000 path streams chunks with
-  ~16 input samples of resampler lookahead.
+  ~16 input samples of resampler lookahead.  `LUMEN_TTS_PARAM_EARLY_STREAM`
+  (flag 0x200) is independent of normalization/DSP buffering: it lowers the
+  first *synthesis* callback on long text by selecting/rendering phrase by
+  phrase; when normalization, DSP smoothing or a non-default volume envelope
+  buffers the whole utterance, those stages still wait for the full phrase
+  stream.  The callback S16 scratch buffer inside each stream is reused, so
+  normal streaming does not allocate per callback after warm-up.
 - A zero `params` struct without `lumen_tts_params_init` is rejected
   (`struct_size` error); missing pack/voice/preset/output rate, bad/unreadable
   explicit dictionary, and callback errors return a descriptive message in
@@ -226,17 +238,24 @@ Semantics and cancellation:
 ```sh
 scripts/build_ffi.sh        # cargo build --release; stages dist/lib/* + dist/include/lumen_tts.h
 scripts/ffi_c_test.sh       # compiles/runs tests/c/ffi_smoke.c and tests/c/ffi_params.c against dist/lib/liblumen_tts.a
+scripts/stream_bench.sh [voices_dir] [voice] [short_reps] [long_reps]
+                            # C ABI streaming latency + cancellation benchmark
 ```
 
 `tests/c/ffi_smoke.c` checks voice listing, 22050 Hz rendering, callback and
 pre-run cancellation, 48000 Hz resampling and error strings.
 `tests/c/ffi_params.c` is the end-to-end parameter/dictionary matrix: all
 fields above, all six standard pack ids, `params_init` enforcement, chunk
-equality and clamps, threads determinism, output-rate ratio, presets/aliases/
-persona, dictionary file/dir/colon/relative/override/error cases, finite
-output, and no hard clipping.  The Rust ABI tests live in `engine/src/ffi.rs`;
-a separate test verifies streaming PCM equals offline PCM sample-for-sample
-for matching options.
+equality and clamps, threads determinism, output-rate ratio, early-stream long
+text duration/format and early+48000 Hz checks, presets/aliases/persona,
+dictionary file/dir/colon/relative/override/error cases, finite output, and no
+hard clipping.  `tests/c/ffi_stream_bench.c` (via `scripts/stream_bench.sh`)
+measures first-chunk/total latency p50/p95 for normal vs early streaming at
+22050/48000 Hz on short and long text plus callback-issued, callback-return
+and concurrent `lumen_tts_stream_cancel` latency.  The Rust ABI tests live in
+`engine/src/ffi.rs` (including early-stream duration/format/48k checks); a
+separate test verifies normal streaming PCM equals offline PCM
+sample-for-sample for matching options.
 
 ### Pull-based f32 C ABI
 

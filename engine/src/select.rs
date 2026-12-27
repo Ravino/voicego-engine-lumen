@@ -437,6 +437,12 @@ fn score_with_ctx(
     if rec.unit_count >= 2 {
         cost -= 0.2;
     }
+    // Units recovered by unit-id range inference (flag bit 3) are usable
+    // fallbacks but slightly disfavoured versus explicitly context-labelled
+    // units so adding them does not perturb existing selection paths.
+    if rec.flags & 8 != 0 {
+        cost += 5.0;
+    }
     cost
 }
 
@@ -576,6 +582,9 @@ fn score_candidate(
     // Slight preference for 2-unit groups (the typical complete phone unit).
     if rec.unit_count >= 2 {
         cost -= 0.2;
+    }
+    if rec.flags & 8 != 0 {
+        cost += 5.0;
     }
     let _ = matched;
     cost

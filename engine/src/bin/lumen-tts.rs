@@ -444,6 +444,54 @@ fn main() {
             "stream-bench reps={} phones={} dur={:.3}s first_chunk_ms p50={:.2} p95={:.2} max={:.2} total_ms p50={:.2} p95={:.2} rtf={:.1}x early={}",
             stream_reps, phones, dur, f50, f95, fmax, t50, t95, rtf, cfg.early_stream
         );
+        // One instrumented session to show where streaming allocations occur:
+        // session setup vs per-chunk rendering (chunk buffers are caller-owned
+        // and reused, so the post-first-chunk count is render/selection scratch).
+        ALLOC_COUNT.store(0, Ordering::Relaxed);
+        ALLOC_BYTES.store(0, Ordering::Relaxed);
+        let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let mut sess =
+            lumen_tts::pipeline::SynthesisSession::new(&voice, &text, cfg.clone(), cancel)
+                .expect("stream alloc probe session");
+        let setup_allocs = ALLOC_COUNT.load(Ordering::Relaxed);
+        let setup_bytes = ALLOC_BYTES.load(Ordering::Relaxed);
+        let mut tmp: Vec<f32> = Vec::new();
+        let mut chunks = 0usize;
+        let mut after_first_allocs = 0u64;
+        let mut after_first_bytes = 0u64;
+        let mut first_chunk_allocs = 0u64;
+        let mut max_chunk_allocs = 0u64;
+        loop {
+            tmp.clear();
+            let before_a = ALLOC_COUNT.load(Ordering::Relaxed);
+            let before_b = ALLOC_BYTES.load(Ordering::Relaxed);
+            let n = sess
+                .next_chunk_into(&mut tmp, 1024)
+                .expect("stream alloc chunk");
+            let da = ALLOC_COUNT.load(Ordering::Relaxed) - before_a;
+            let db = ALLOC_BYTES.load(Ordering::Relaxed) - before_b;
+            if n == 0 {
+                break;
+            }
+            if chunks == 0 {
+                first_chunk_allocs = da;
+            } else {
+                after_first_allocs += da;
+                after_first_bytes += db;
+            }
+            max_chunk_allocs = max_chunk_allocs.max(da);
+            chunks += 1;
+        }
+        eprintln!(
+            "stream-alloc setup={} allocs/{}KB first_chunk={} allocs after_first={} allocs/{}KB max_chunk={} chunks={}",
+            setup_allocs,
+            setup_bytes / 1024,
+            first_chunk_allocs,
+            after_first_allocs,
+            after_first_bytes / 1024,
+            max_chunk_allocs,
+            chunks
+        );
         return;
     }
     if bench_reps > 0 {

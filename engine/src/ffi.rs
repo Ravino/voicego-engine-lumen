@@ -53,6 +53,7 @@ const FLAG_BRIGHTNESS_SET: u32 = 0x20;
 const FLAG_WARMTH_SET: u32 = 0x40;
 const FLAG_RESONANCE_SET: u32 = 0x80;
 const FLAG_BREATH_SET: u32 = 0x100;
+const FLAG_EARLY_STREAM: u32 = 0x200;
 
 const DEFAULT_CHUNK_SAMPLES: usize = 1024;
 const MIN_CHUNK_SAMPLES: usize = 64;
@@ -372,11 +373,15 @@ unsafe fn emit_pcm(
     samples: &[f32],
     rate: u32,
     gain: f32,
+    pcm: &mut Vec<i16>,
 ) -> bool {
     if samples.is_empty() {
         return true;
     }
-    let mut pcm = Vec::with_capacity(samples.len());
+    pcm.clear();
+    if pcm.capacity() < samples.len() {
+        pcm.reserve(samples.len() - pcm.capacity());
+    }
     for &x in samples {
         let mut v = (x * gain * 32767.0).round();
         if !v.is_finite() {
@@ -408,6 +413,7 @@ struct Sink<'a> {
     chunk_samples: usize,
     cancel: &'a AtomicBool,
     pending: Vec<f32>,
+    pcm: Vec<i16>,
 }
 
 impl<'a> Sink<'a> {
@@ -427,6 +433,7 @@ impl<'a> Sink<'a> {
             chunk_samples,
             cancel,
             pending: Vec::with_capacity(chunk_samples * 2),
+            pcm: Vec::with_capacity(chunk_samples),
         }
     }
 
@@ -434,7 +441,16 @@ impl<'a> Sink<'a> {
         if self.cancel.load(Ordering::Acquire) {
             return false;
         }
-        let ok = unsafe { emit_pcm(self.cb, self.userdata, samples, self.rate, self.gain) };
+        let ok = unsafe {
+            emit_pcm(
+                self.cb,
+                self.userdata,
+                samples,
+                self.rate,
+                self.gain,
+                &mut self.pcm,
+            )
+        };
         if !ok {
             self.cancel.store(true, Ordering::Release);
             return false;
@@ -448,20 +464,26 @@ impl<'a> Sink<'a> {
         self.pending.extend_from_slice(samples);
         while self.pending.len() >= self.chunk_samples {
             let n = self.chunk_samples;
-            let ok = {
-                // Split the borrow so emit_now can borrow self mutably.
-                let (chunk, rest) = self.pending.split_at(n);
-                let ok = if self.cancel.load(Ordering::Acquire) {
-                    false
-                } else {
-                    let ok =
-                        unsafe { emit_pcm(self.cb, self.userdata, chunk, self.rate, self.gain) };
-                    if !ok {
-                        self.cancel.store(true, Ordering::Release);
+            let cancelled = self.cancel.load(Ordering::Acquire);
+            let ok = if cancelled {
+                false
+            } else {
+                let ok = {
+                    let (chunk, _rest) = self.pending.split_at(n);
+                    unsafe {
+                        emit_pcm(
+                            self.cb,
+                            self.userdata,
+                            chunk,
+                            self.rate,
+                            self.gain,
+                            &mut self.pcm,
+                        )
                     }
-                    ok
                 };
-                let _ = rest;
+                if !ok {
+                    self.cancel.store(true, Ordering::Release);
+                }
                 ok
             };
             if !ok {
@@ -519,6 +541,10 @@ unsafe fn build_options(params: *const Params, voice: &Voice) -> Result<BuiltOpt
     // Reserved for the offline path; streaming applies its own flags below.
     cfg.output_rate = 0;
     cfg.dsp_smooth = 0.0;
+    // Opt-in phrase-wise lazy selection/emission at pause boundaries.  It
+    // lowers first-chunk latency on long text; the default remains the
+    // whole-utterance selection path so streaming equals offline PCM.
+    cfg.early_stream = p.flags & FLAG_EARLY_STREAM != 0;
     cfg.rate = finite_positive(p.rate)
         .unwrap_or(1.0)
         .clamp(MIN_RATE, MAX_RATE);
@@ -1302,6 +1328,74 @@ mod tests {
             let n = h.join().unwrap();
             assert!(n > 1000);
         }
+        lumen_tts_engine_free(eng);
+    }
+
+    #[test]
+    fn ffi_early_stream_and_output_rate_if_data_present() {
+        let Some((dir, voice_id)) =
+            require_voice("ffi_early_stream_and_output_rate_if_data_present")
+        else {
+            return;
+        };
+        let dir_c = CString::new(dir.to_string_lossy().as_bytes()).unwrap();
+        let mut err = [0i8; 256];
+        let eng = lumen_tts_engine_new(dir_c.as_ptr(), ptr::null(), err.as_mut_ptr(), err.len());
+        assert!(!eng.is_null());
+        let voice = CString::new(voice_id).unwrap();
+        let long = CString::new(concat!(
+            "Здравствуйте! Сегодня двадцать седьмое декабря две тысячи двадцать шестого года. ",
+            "В Москве минус пять градусов, а в Санкт-Петербурге дождь. ",
+            "Мне в двенадцать сорок пять минут, пожалуйста. ",
+            "После обеда мы пойдём гулять в парк, если погода останется хорошей. ",
+            "Потом мы вернёмся домой и будем пить горячий чай с лимоном и мёдом. ",
+            "Завтра утром нужно рано встать и успеть на первый поезд в центр города. ",
+            "Вечером мы посмотрим интересный фильм и обсудим все новости этого дня. ",
+            "В выходные друзья пригласили нас на дачу, где уже расцвели яблони и сирень. ",
+            "Мы возьмём с собой книги, тёплую одежду и небольшой термос с кофе. ",
+            "Пожалуйста, не забудьте закрыть окно перед выходом из дома!"
+        ))
+        .unwrap();
+        let mut base = Params::default();
+        base.voice = voice.as_ptr();
+        base.text = long.as_ptr();
+        base.chunk_samples = 512;
+
+        let render = |p: &Params, err: &mut [i8; 256]| -> Vec<i16> {
+            let stream = lumen_tts_stream_new(eng, p, err.as_mut_ptr(), err.len());
+            assert!(!stream.is_null(), "stream_new failed: {:?}", unsafe {
+                CStr::from_ptr(err.as_ptr())
+            });
+            let mut got: Vec<i16> = Vec::new();
+            let rc = lumen_tts_stream_run(
+                stream,
+                Some(on_collect),
+                &mut got as *mut Vec<i16> as *mut c_void,
+                err.as_mut_ptr(),
+                err.len(),
+            );
+            assert_eq!(rc, STATUS_OK);
+            lumen_tts_stream_free(stream);
+            got
+        };
+        let normal = render(&base, &mut err);
+        let mut early_p = base;
+        early_p.flags = FLAG_EARLY_STREAM;
+        let early = render(&early_p, &mut err);
+        assert!(normal.len() > 100_000 && early.len() > 100_000);
+        let diff = (early.len() as f64 - normal.len() as f64).abs() / normal.len() as f64;
+        assert!(diff < 0.03, "early duration differs {:.3}%", diff * 100.0);
+        let peak = early.iter().map(|&x| (x as i32).abs()).max().unwrap_or(0);
+        assert!(peak > 1000 && peak < 32767);
+
+        let mut early48_p = early_p;
+        early48_p.output_rate = 48000;
+        let early48 = render(&early48_p, &mut err);
+        let ratio = early48.len() as f64 / early.len() as f64;
+        assert!(
+            (ratio - 48000.0 / 22050.0).abs() < 0.01,
+            "early 48k ratio {ratio}"
+        );
         lumen_tts_engine_free(eng);
     }
 

@@ -29,9 +29,13 @@ under MIT OR Apache-2.0.
   `young`, `deep`, `radio`, `resonant`, `whisper`, `velvet`, `warmbreath`,
   `softlow`), formant shift, 3-band EQ, breathiness, rate, pitch and tone.
 - Streaming session API with cancellation and chunk-size-invariant output;
-  optional 22.05 kHz / 48 kHz output via windowed-sinc resampling.
+  optional 22.05 kHz / 48 kHz output via cached windowed-sinc resampling with
+  runtime-dispatched SIMD kernels; opt-in phrase-wise early streaming
+  (`LUMEN_TTS_PARAM_EARLY_STREAM`, flag `0x200`) for low first-chunk latency
+  on long text.
 - Stable C ABI v1 (`lumen_tts.h`): S16LE callbacks, engine/stream handles,
-  JSON voice listing, parameter validation and thread-safe cancellation.
+  JSON voice listing, parameter validation, thread-safe cancellation and a
+  reusable callback scratch buffer.
 - Built-in Russian core dictionary (`dicts/ru_core.dict`) plus pack-local and
   user dictionary layers.
 
@@ -70,7 +74,11 @@ python3 scripts/make_synthetic_pack.py build/ci-voices
 and pre-run cancellation, 48 kHz resampling and error strings using either
 synthetic fixture packs or real packs.  `tests/c/ffi_params.c` is compiled and
 linked in every run and run against real packs when present (the
-synthetic fixture prints `SKIP` for the full parameter matrix).
+synthetic fixture prints `SKIP` for the full parameter matrix); it covers the
+early-stream flag and early+48 kHz long-text checks.  `scripts/stream_bench.sh`
+builds and runs `tests/c/ffi_stream_bench.c`, measuring first-chunk/total
+latency p50/p95 for normal vs early streaming at 22050/48000 Hz and
+cancellation latency.
 
 The stable ABI exports an opaque engine handle, one stream handle per
 synthesis, JSON voice metadata, a callback-based mono S16LE PCM path, preset /
@@ -102,7 +110,8 @@ for the manifest and binary layout.
 Voice data is never included in this repository or in release bundles.  End
 users are responsible for the rights to the packs and archives they use.  The
 optional local importer `lumen-convert` ([docs/CONVERTER.md](docs/CONVERTER.md))
-is not called by the engine at runtime.
+is not called by the engine at runtime; it infers complete unlabeled allophone
+groups conservatively and flags them as selection fallbacks.
 
 ## CLI
 
@@ -120,10 +129,13 @@ lumen-tts (--voice-dir DIR | [--voices-dir DIR] --voice ID) --text TEXT
 ```
 
 Default output is a mono signed 16-bit WAV at 22.05 kHz, peak-normalized to
-0.92 unless `--no-normalize`.  `--rate` is clamped to `[0.25, 8.0]`; values
-above 4.0 run in floor-limited high-speed mode (effective speed saturates
-around 3.2-3.5x).  See [docs/API.md](docs/API.md) for the complete option,
-C ABI and parameter reference.
+0.92 unless `--no-normalize`.  `--early-stream 1` lowers first-chunk latency
+on long text by selecting/rendering phrase by phrase; it is opt-in because
+phrase splitting can change duration by ~0.3-2.5% (common < 1% long text).
+`--rate` is clamped to `[0.25, 8.0]`; values above 4.0 run in floor-limited
+high-speed mode (effective speed saturates around 3.2-3.5x).  See
+[docs/API.md](docs/API.md) for the complete option, C ABI and parameter
+reference.
 
 ## Dictionaries
 

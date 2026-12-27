@@ -107,18 +107,25 @@ fn rd_u64(b: &[u8], off: usize) -> u64 {
 
 fn load_features(dir: &Path, n_groups: usize) -> Option<Vec<[f32; 8]>> {
     let b = std::fs::read(dir.join("features.bin")).ok()?;
-    if b.len() < 24 || &b[0..8] != b"VGTTSF01" {
+    // Legacy feature layout: the writer emits a 28-byte header
+    // (magic/version/count/dim/reserved) followed by 8 f32 per record, while
+    // the reader reads records from offset 24: record i is therefore
+    // [previous record f7, current record f0..f6].  Existing packs and the
+    // calibrated selection path depend on this layout; keep the reader offset
+    // and have the converter preserve it when inserting inferred records.
+    const FEAT_HEADER: usize = 24;
+    if b.len() < FEAT_HEADER || &b[0..8] != b"VGTTSF01" {
         return None;
     }
     let version = rd_u32(&b, 8);
     let n = rd_u64(&b, 12) as usize;
     let dim = rd_u32(&b, 20) as usize;
-    if version != 1 || n != n_groups || dim != 8 || b.len() < 24 + n * dim * 4 {
+    if version != 1 || n != n_groups || dim != 8 || b.len() < FEAT_HEADER + n * dim * 4 {
         return None;
     }
     let mut out = Vec::with_capacity(n);
     for i in 0..n {
-        let base = 24 + i * dim * 4;
+        let base = FEAT_HEADER + i * dim * 4;
         let mut f = [0f32; 8];
         for (k, slot) in f.iter_mut().enumerate() {
             let o = base + k * 4;
@@ -208,6 +215,12 @@ impl Voice {
         let mut base_hist = [0u32; 256];
         let mut durs_by_sym: Vec<Vec<u32>> = vec![Vec::new(); 256];
         for r in &records {
+            // Inferred units (flag bit 3) inherit the calibrated statistics
+            // of their explicitly labelled peers; they do not shift target
+            // duration/b0 statistics or the voice modal baseline.
+            if r.flags & 8 != 0 {
+                continue;
+            }
             let si = r.sym as usize;
             let s = &mut stats[si];
             s.count += 1;
@@ -234,7 +247,7 @@ impl Voice {
                 };
                 let voiced_cnt = records
                     .iter()
-                    .filter(|r| r.sym as usize == s && r.b0 > 0)
+                    .filter(|r| r.sym as usize == s && r.b0 > 0 && r.flags & 8 == 0)
                     .count();
                 stats[s].mean_b0 = if voiced_cnt > 0 {
                     bp_sum[s] as f32 / voiced_cnt as f32

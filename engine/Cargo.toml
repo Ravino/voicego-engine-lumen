@@ -1,6 +1,6 @@
 [package]
 name = "lumen-tts"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2021"
 description = "lumen: independent Russian speech synthesis engine (unit selection, TD-PSOLA/WSOLA, open voice packs)"
 license = "MIT OR Apache-2.0"

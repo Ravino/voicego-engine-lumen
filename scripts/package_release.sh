@@ -2,9 +2,9 @@
 # Package a deterministic release bundle for one platform.
 #
 # Usage: scripts/package_release.sh VERSION PLATFORM TAG [OUTDIR]
-#   VERSION  numeric version without leading v (e.g. 0.1.0)
+#   VERSION  numeric version without leading v (e.g. 0.1.1)
 #   PLATFORM linux-amd64 or linux-arm64
-#   TAG      release tag (e.g. v0.1.0)
+#   TAG      release tag (e.g. v0.1.1)
 #   OUTDIR   output directory (default: release-assets)
 #
 # Expects ./scripts/build_ffi.sh to have staged dist/{lib,include,bin}.
@@ -39,7 +39,7 @@ install -m 0644 README.md LICENSE LICENSE-MIT LICENSE-APACHE "$STAGE/"
 install -m 0644 docs/*.md "$STAGE/docs/"
 install -m 0644 dicts/*.dict "$STAGE/dicts/"
 install -m 0644 tools/*.py tools/stress_suite.txt "$STAGE/tools/"
-install -m 0644 configs/example.env "$STAGE/configs/example.env"
+install -m 0644 configs/example.env configs/lumen-plugin.json "$STAGE/configs/"
 printf '%s\n' "$VERSION" > "$STAGE/VERSION"
 chmod 0644 "$STAGE/VERSION"
 

@@ -51,8 +51,8 @@ jobs:
 
       - name: Deterministic bundle dry run
         run: |
-          ./scripts/package_release.sh 0.1.0 linux-amd64 v0.1.0 build/dry-run-assets
-          ./scripts/package_release.sh 0.1.0 linux-amd64 v0.1.0 build/dry-run-assets-2
-          cmp build/dry-run-assets/lumen-tts-0.1.0-linux-amd64.tar.gz \
-              build/dry-run-assets-2/lumen-tts-0.1.0-linux-amd64.tar.gz
-          tar -tzf build/dry-run-assets/lumen-tts-0.1.0-linux-amd64.tar.gz
+          ./scripts/package_release.sh 0.1.1 linux-amd64 v0.1.1 build/dry-run-assets
+          ./scripts/package_release.sh 0.1.1 linux-amd64 v0.1.1 build/dry-run-assets-2
+          cmp build/dry-run-assets/lumen-tts-0.1.1-linux-amd64.tar.gz \
+              build/dry-run-assets-2/lumen-tts-0.1.1-linux-amd64.tar.gz
+          tar -tzf build/dry-run-assets/lumen-tts-0.1.1-linux-amd64.tar.gz

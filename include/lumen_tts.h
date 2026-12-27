@@ -69,6 +69,10 @@ typedef enum lumen_tts_status {
 #define LUMEN_TTS_PARAM_WARMTH_SET     0x40u /* force warmth_db override */
 #define LUMEN_TTS_PARAM_RESONANCE_SET  0x80u /* force resonance_db override */
 #define LUMEN_TTS_PARAM_BREATH_SET     0x100u /* force breathiness override */
+#define LUMEN_TTS_PARAM_EARLY_STREAM   0x200u /* phrase-wise lazy selection/emission;
+                                                     lower first-chunk latency on long text;
+                                                     duration may differ ~0.3-2.5% from offline
+                                                     depending on pause/phrase split */
 
 /*
  * Request parameters for lumen_tts_stream_new().
@@ -207,7 +211,12 @@ void lumen_tts_string_free(char *s);
  * preset/persona, dictionary paths, output_rate and style values are validated
  * here).  Returns NULL on failure and writes a message to err, also mirrored
  * by lumen_tts_last_error().  Empty text is valid and produces zero
- * callbacks on run.
+ * callbacks on run.  LUMEN_TTS_PARAM_EARLY_STREAM selects/renders phrase by
+ * phrase at pause boundaries (>=90 ms): the first PCM callback can arrive
+ * before later phrases are selected.  The default whole-utterance path remains
+ * sample-identical to offline synthesis; early mode is opt-in because
+ * phrase-wise selection can change total duration slightly (~0.3-2.5%
+ * depending on pause/phrase split; typically <1% on long text).
  */
 lumen_tts_stream *lumen_tts_stream_new(lumen_tts_engine *engine,
                                                const lumen_tts_params *params,

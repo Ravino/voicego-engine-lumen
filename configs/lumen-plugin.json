@@ -19,8 +19,12 @@
     "threads": 8,
     "beam_width": 32,
     "top_k": 160,
-    "crossfade_samples": 128
+    "crossfade_samples": 128,
+    "output_rate": 0,
+    "normalize": false,
+    "early_stream": false,
+    "chunk_samples": 1024
   },
   "max_requested_rate_warn": 4.0,
-  "note": "Voice packs are user-local and never shipped in this repository; engine/library contain no voice data."
+  "note": "output_rate 0/native (22050) or 48000; early_stream (C flag 0x200) selects/renders phrase by phrase for lower first-chunk latency at a ~0.3-2.5% duration tradeoff, default off; chunk_samples clamps [64,8192]. Voice packs are user-local and never shipped in this repository; engine/library contain no voice data."
 }
