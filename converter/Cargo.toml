@@ -1,0 +1,13 @@
+[package]
+name = "lumen-convert"
+version = "0.1.0"
+edition = "2021"
+description = "lumen: optional local importer for user-supplied legacy voice archives"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/Ravino/voicego-engine-lumen"
+authors = ["Evgeniy Nekrasov <evgeniynekrasov@tutamail.com>"]
+build = "build.rs"
+
+[[bin]]
+name = "lumen-convert"
+path = "src/main.rs"

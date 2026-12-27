@@ -1,0 +1,26 @@
+{
+  "_comment": "Illustrative configuration for a lumen engine integration.",
+  "engine": "lumen",
+  "engine_binary": "bin/lumen-tts",
+  "library": "lib/liblumen_tts.so",
+  "voices_dir": "",
+  "voices_dir_env": "LUMEN_VOICES_DIR",
+  "default_voice": "yar",
+  "sample_rate": 22050,
+  "channels": 1,
+  "dictionary_files": [],
+  "dictionary_dirs": [],
+  "default_options": {
+    "rate": 1.0,
+    "pitch_semitones": 0.0,
+    "tone": 1.0,
+    "preset": "neutral",
+    "style_mask": 0,
+    "threads": 8,
+    "beam_width": 32,
+    "top_k": 160,
+    "crossfade_samples": 128
+  },
+  "max_requested_rate_warn": 4.0,
+  "note": "Voice packs are user-local and never shipped in this repository; engine/library contain no voice data."
+}

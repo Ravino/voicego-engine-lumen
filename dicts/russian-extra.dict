@@ -1,0 +1,22 @@
+# Example pack/user dictionary (UTF-8). '#' starts a comment.
+# Syntax: see ../docs/DICTIONARY.md. Later matching rules override earlier ones.
+
+# Stress rules (0-based vowel index). Use next=/prev= for homographs.
+stress звонит 1
+stress договор 2
+
+# Homographs: за́мок (castle) vs замо́к (lock).
+stress замок 0 next=стоит
+stress замок 1 prev=на
+
+# Pronunciation exception: canonical engine phone string (spaces ignored).
+# Inspect symbols for any word with: lumen-tts --debug-phones --text "..."
+phones что S t O
+
+# Abbreviation expansion (re-fed to frontend; overrides built-in expansion).
+abbrev т.д. так далее
+abbrev РФ Российская Федерация
+
+# Number spelling override.
+number 2026 две тысячи двадцать шесть
+number 42 сорок два

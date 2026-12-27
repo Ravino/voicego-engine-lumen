@@ -1,0 +1,8 @@
+/target/
+/dist/
+/build/
+/.smoke/
+/voices/
+*.wav
+__pycache__/
+*.pyc

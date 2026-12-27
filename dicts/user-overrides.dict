@@ -1,0 +1,14 @@
+# Example user override dictionary, loaded after packs and built-ins.
+# Put a .dict/.txt file in ~/.config/voicego/voices/ or point
+# LUMEN_DICTIONARY_FILE / --dict at this file.
+
+# Override any pack/builtin rule by repeating the key later.
+stress звонит 1
+
+# Contextual homograph rules.
+stress замок 0 next=стоит
+stress замок 1 prev=на
+
+phones что S t O
+abbrev т.д. так далее
+number 42 сорок два

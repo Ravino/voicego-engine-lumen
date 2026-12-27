@@ -1,0 +1,21 @@
+[package]
+name = "lumen-tts"
+version = "0.1.0"
+edition = "2021"
+description = "lumen: independent Russian speech synthesis engine (unit selection, TD-PSOLA/WSOLA, open voice packs)"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/Ravino/voicego-engine-lumen"
+authors = ["Evgeniy Nekrasov <evgeniynekrasov@tutamail.com>"]
+
+[lib]
+name = "lumen_tts"
+path = "src/lib.rs"
+crate-type = ["cdylib", "staticlib", "rlib"]
+
+[[bin]]
+name = "lumen-tts"
+path = "src/bin/lumen-tts.rs"
+
+[[bin]]
+name = "lumen-train"
+path = "src/bin/lumen-train.rs"

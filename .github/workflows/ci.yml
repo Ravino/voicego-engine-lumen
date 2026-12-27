@@ -1,0 +1,58 @@
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  build-test:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Install system Opus runtime (optional importer link)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libopus0
+
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+
+      - name: Clippy
+        run: cargo clippy --all-targets --locked
+
+      - name: Build release libraries and binaries
+        run: cargo build --release --locked
+
+      - name: Run tests without private voice packs
+        run: env -u LUMEN_VOICES_DIR cargo test --release --locked
+
+      - name: Build C ABI artifacts
+        run: ./scripts/build_ffi.sh --locked
+
+      - name: C ABI smoke with synthetic voice packs
+        run: |
+          python3 scripts/make_synthetic_pack.py build/ci-voices
+          ./scripts/ffi_c_test.sh build/ci-voices yar_premium
+
+      - name: Check shared library linkage and exported symbols
+        run: |
+          ldd dist/lib/liblumen_tts.so | tee build/ldd.txt
+          if grep -vE 'linux-vdso|libgcc_s\.so|libm\.so|libc\.so|ld-linux' build/ldd.txt | grep -q '=>'; then
+            echo "unexpected runtime dependency" >&2
+            exit 1
+          fi
+          nm -D --defined-only dist/lib/liblumen_tts.so | grep -E ' (lumen_tts_|lumen_)' | sort
+
+      - name: Deterministic bundle dry run
+        run: |
+          ./scripts/package_release.sh 0.1.0 linux-amd64 v0.1.0 build/dry-run-assets
+          ./scripts/package_release.sh 0.1.0 linux-amd64 v0.1.0 build/dry-run-assets-2
+          cmp build/dry-run-assets/lumen-tts-0.1.0-linux-amd64.tar.gz \
+              build/dry-run-assets-2/lumen-tts-0.1.0-linux-amd64.tar.gz
+          tar -tzf build/dry-run-assets/lumen-tts-0.1.0-linux-amd64.tar.gz
